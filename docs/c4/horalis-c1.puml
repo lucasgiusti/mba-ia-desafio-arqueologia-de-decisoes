@@ -1,0 +1,37 @@
+@startuml horalis-c1
+!include <C4/C4_Context>
+
+title Horalis — Diagrama de Contexto (C1) — estado no HEAD
+
+LAYOUT_WITH_LEGEND()
+
+Person(recepcao, "Recepção da clínica", "Usuário do painel (papel 'recepcao'): agenda, pacientes, anexos, lista de espera")
+Person(admin, "Administrador da clínica", "Usuário do painel (papel 'admin'). O papel é só exibido: não há autorização por papel")
+Person(profissional, "Profissional de saúde", "Usuário do painel (papel 'profissional')")
+Person(paciente, "Paciente", "Marca, consulta e cancela consultas pelo app; recebe lembretes por WhatsApp ou SMS")
+
+System(horalis, "Horalis", "SaaS multi-clínica de agendamento (monólito Laravel 10 / PHP 8.2): painel Blade, API /api/v1 e lembretes 24h antes da consulta. Banco único com tenant_id; anexos em S3")
+
+System_Ext(app_paciente, "App do paciente", "Cliente da API /api/v1 (código fora deste repositório); autentica com token Sanctum do paciente")
+System_Ext(whatsapp, "WhatsApp Cloud API (Meta)", "Envio de mensagem template 'lembrete_consulta' (graph.facebook.com)")
+System_Ext(twilio, "Twilio", "Envio de SMS (api.twilio.com); fallback do WhatsApp")
+System_Ext(sentry, "Sentry", "Captura de exceções não tratadas")
+
+Rel(recepcao, horalis, "Gerencia agenda, agendamentos, pacientes e anexos", "HTTPS (navegador)")
+Rel(admin, horalis, "Usa o painel", "HTTPS (navegador)")
+Rel(profissional, horalis, "Usa o painel", "HTTPS (navegador)")
+Rel(paciente, app_paciente, "Marca, consulta e cancela consultas")
+Rel(app_paciente, horalis, "Emite token, lista horários, cria e cancela agendamentos", "HTTPS/JSON (/api/v1)")
+Rel(horalis, whatsapp, "Envia lembrete (paciente com opt-in aceita_whatsapp)", "HTTPS/JSON (Graph API)")
+Rel(horalis, twilio, "Envia lembrete por SMS quando o WhatsApp não aceita ou falha", "HTTPS/REST")
+Rel(horalis, sentry, "Reporta exceções", "HTTPS")
+Rel(whatsapp, paciente, "Entrega o lembrete", "WhatsApp")
+Rel(twilio, paciente, "Entrega o lembrete", "SMS")
+
+note bottom of horalis
+  Sem canal de e-mail (MAIL_MAILER=log; canais = whatsapp, sms).
+  Armazenamento de objetos S3 é parte do sistema (ver C2).
+  Drivers de lembrete padrão = 'log' no .env.example.
+end note
+
+@enduml

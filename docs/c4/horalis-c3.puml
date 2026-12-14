@@ -1,0 +1,70 @@
+@startuml horalis-c3
+!include <C4/C4_Component>
+
+title Horalis — Diagrama de Componentes (C3) da Aplicação Laravel — estado no HEAD
+
+LAYOUT_WITH_LEGEND()
+
+Container(nginx, "Servidor web", "nginx 1.27", "Repassa PHP via FastCGI")
+ContainerDb(postgres, "Banco de dados", "PostgreSQL 16", "Schema único com tenant_id")
+ContainerDb(redis, "Redis", "Redis 7.2", "Fila, sessão e cache")
+ContainerDb(s3, "Armazenamento de anexos", "AWS S3", "Bucket horalis-anexos")
+System_Ext(whatsapp, "WhatsApp Cloud API (Meta)", "graph.facebook.com")
+System_Ext(twilio, "Twilio", "api.twilio.com")
+System_Ext(sentry, "Sentry", "Rastreamento de erros")
+
+Container_Boundary(app, "Aplicação (PHP-FPM, Laravel 10)") {
+  Component(painel, "Controllers do painel", "Laravel Controllers + Blade", "AgendaController, AgendamentoController, AnexoController, PacienteController, ProfissionalController, ListaEsperaController")
+  Component(login, "LoginController", "Laravel Controller (Auth)", "Login/logout do painel com guard web (sessão)")
+  Component(api, "Controllers Api/V1", "Laravel Controllers", "AuthController (emite token), HorarioController, AgendamentoController; resposta via AgendamentoResource")
+  Component(sanctum, "Autenticação da API", "laravel/sanctum 3.3 (auth:sanctum)", "Personal access tokens emitidos para Paciente (HasApiTokens), sem expiração")
+  Component(identificar, "IdentificarTenant", "Middleware (alias 'tenant')", "Lê tenant_id do usuário autenticado (User ou Paciente) e define o TenantContext; 401 sem usuário, 403 sem clínica")
+  Component(tenancy, "Tenancy", "TenantContext, TenantScope, BelongsToTenant", "Contexto singleton da clínica; escopo global WHERE tenant_id; preenche tenant_id ao criar")
+  Component(disponibilidade, "Disponibilidade", "App\\Agenda", "Horários livres pela grade semanal, conflitos, feriados (config/feriados.php) e bloqueios")
+  Component(anexos, "ArmazenamentoAnexos", "App\\Anexos, Laravel Storage (disco s3)", "Grava anexo por tenant/agendamento e gera URL temporária de 10 minutos")
+  Component(cripto, "Criptografia de dados do paciente", "HashCpf + casts encrypted/hashed", "HMAC-SHA256 do CPF para busca (cpf_hash); cpf e notas_clinicas criptografados com APP_KEY; regra de validação Cpf")
+  Component(eventos, "Evento e listeners de status", "AgendamentoStatusAlterado, RegistrarMudancaDeStatus, AvisarListaEspera", "Síncronos: log da mudança e marcação avisado_em na lista de espera (sem mensagem ao paciente)")
+  Component(models, "Models Eloquent", "Eloquent ORM", "Agendamento, Anexo, Bloqueio, Disponibilidade, ListaEspera, Paciente, Profissional, Servico, User (com BelongsToTenant) e Tenant")
+  Component(handler, "Handler de exceções", "App\\Exceptions\\Handler", "Envia exceções não tratadas ao Sentry")
+}
+
+Container_Boundary(fila, "Mesma base de código executada pelo scheduler e pelo worker") {
+  Component(comando, "lembretes:enfileirar", "EnfileirarLembretes (Artisan Command)", "A cada 10 min, por clínica: agendamentos ativos nas próximas 24h sem lembrete_enviado_em")
+  Component(job, "EnviarLembreteAgendamento", "Laravel Job (ShouldQueue), fila notificacoes", "tries 3, backoff 30/120/300 s; envia e marca lembrete_enviado_em; não define TenantContext")
+  Component(fabrica, "FabricaDeCanais / CanalComFallback", "App\\Lembretes (CanalLembrete)", "Monta a cadeia whatsapp → sms; pula canal que não aceita, tenta o próximo em falha, lança FalhaNoEnvioDoLembrete se todos falham; driver 'log' embrulha em LogCanal")
+  Component(wa, "WhatsAppCloud", "CanalLembrete, Laravel Http", "Template pt_BR; só para paciente com aceita_whatsapp e telefone")
+  Component(sms, "SmsTwilio", "CanalLembrete, Laravel Http", "SMS com basic auth; telefone em E.164 (Telefone)")
+}
+
+Rel(nginx, login, "Requisições do painel", "FastCGI")
+Rel(nginx, painel, "Requisições do painel (web, auth)", "FastCGI")
+Rel(nginx, api, "Requisições /api/v1", "FastCGI")
+Rel(painel, identificar, "Passa pelo middleware 'tenant'")
+Rel(api, sanctum, "Exige token (exceto /auth/token)")
+Rel(api, identificar, "Passa pelo middleware 'tenant'")
+Rel(identificar, tenancy, "Define a clínica atual")
+Rel(api, tenancy, "AuthController define o contexto pela clínica (slug) antes de autenticar")
+Rel(painel, disponibilidade, "Verifica conflito ao criar agendamento")
+Rel(api, disponibilidade, "Lista horários livres e valida marcação")
+Rel(painel, anexos, "Upload e download de anexos")
+Rel(painel, cripto, "Busca paciente por CPF (cpf_hash)")
+Rel(painel, models, "Consulta e altera")
+Rel(api, models, "Consulta e altera (transação com lockForUpdate)")
+Rel(models, eventos, "Agendamento::alterarStatus dispara")
+Rel(models, tenancy, "Escopo global e preenchimento de tenant_id")
+Rel(models, cripto, "Casts e hash do CPF ao salvar Paciente")
+Rel(models, postgres, "Lê e grava", "SQL/TCP 5432")
+Rel(login, redis, "Sessão", "RESP/TCP 6379")
+Rel(anexos, s3, "Grava objeto e assina URL", "HTTPS/S3 API")
+Rel(handler, sentry, "Reporta exceções", "HTTPS")
+
+Rel(comando, models, "Percorre clínicas e filtra por tenant_id explícito")
+Rel(comando, redis, "Cache::add anti-duplicação e dispatch do job", "RESP/TCP 6379")
+Rel(job, models, "Carrega agendamento (sem filtro de tenant no worker)")
+Rel(job, fabrica, "Envia mensagem pela CanalLembrete injetada")
+Rel(fabrica, wa, "1º canal")
+Rel(fabrica, sms, "2º canal (fallback)")
+Rel(wa, whatsapp, "POST /{versao}/{phone_number_id}/messages", "HTTPS/JSON (Graph API)")
+Rel(sms, twilio, "POST /2010-04-01/Accounts/{sid}/Messages.json", "HTTPS/REST")
+
+@enduml
